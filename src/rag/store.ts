@@ -322,13 +322,24 @@ export async function searchNovelChunks(
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   params.push(topK);
   const limitIdx = params.length;
-  const r = await pool.query(`
-    SELECT c.level, c.chapter, c.text, n.title AS "novelTitle",
-           1 - (c.vector <=> $1::vector) AS similarity
-    FROM chunks c JOIN novels n ON n.id = c.novel_id
-    ${where}
-    ORDER BY c.vector <=> $1::vector
-    LIMIT $${limitIdx}
-  `, params);
-  return r.rows as RetrievedChunk[];
+  // HNSW 默认 ef_search=40 偏保守，边缘真值可能漏召回；调到 100——
+  // 当前量级（万级块）延迟仍在毫秒档，命中率优先于扫描量
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL hnsw.ef_search = 100');
+    const r = await client.query(`
+      SELECT c.level, c.chapter, c.text, n.title AS "novelTitle",
+             1 - (c.vector <=> $1::vector) AS similarity
+      FROM chunks c JOIN novels n ON n.id = c.novel_id
+      ${where}
+      ORDER BY c.vector <=> $1::vector
+      LIMIT $${limitIdx}
+    `, params);
+    await client.query('COMMIT');
+    return r.rows as RetrievedChunk[];
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+  }
 }
