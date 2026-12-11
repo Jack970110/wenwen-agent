@@ -12,8 +12,9 @@ import { retrieveLog } from '../logger.js';
  * 降级策略：rerank API 挂了/限流时自动退回向量序——检索可用性优先于排序质量。
  */
 
-/** 粗召回条数：给 rerank 留足候选（召回少了精排无米下锅） */
-const CANDIDATES = 10;
+/** 粗召回条数：给 rerank 留足候选（召回少了精排无米下锅）。
+ * 20 = 评测观察：部分难例真值排在向量序 11~20 位，10 条候选接不住 */
+const CANDIDATES = 20;
 
 export interface RetrievedChunk {
   level: number;
