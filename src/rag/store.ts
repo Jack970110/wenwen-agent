@@ -57,6 +57,9 @@ function ensureSchema(): Promise<void> {
     `);
     logger.info('pgvector 存储已就绪');
   })();
+  // 失败不缓存：首次失败（如 PG 未就绪/扩展未建）后允许下次调用重试，
+  // 否则拒绝状态被永久缓存，DB 恢复后进程内所有查询仍然报错
+  schemaReady.catch(() => { schemaReady = null; });
   return schemaReady;
 }
 
