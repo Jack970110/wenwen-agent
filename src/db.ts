@@ -189,12 +189,43 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, created_at);
 `);
 
+/* ==================== v2 长任务恢复（租约 + 断点产物）====================
+ * 重启/接管的问题本质：执行权是内存态，落库的是进度快照——两者可能脱节。
+ * 解法是把「执行权」也变成 DB 里可仲裁的字段：
+ * - lease_until/lease_owner：租约。执行方心跳续租，租约过期 = 前任进程确实死了，
+ *   其他节点才能原子抢占。发布重叠期（新进程已起、旧进程还活着）靠它防双执行。
+ * - params/public_only：剧本重放需要的受理参数（原来只存在内存，重启即丢）。
+ * - cancel_requested：跨节点取消标记——任务不在本进程执行时，取消只能落库，
+ *   由执行方心跳轮询后自行中止。
+ * - task_artifacts 表：步骤产物（chapters/trend/报告等中间值）按 (task, step) 落库，
+ *   续跑时 done 步骤直接复用产物，不重算——LLM 步骤不重复烧钱，报告不重复写。
+ */
+function addTaskColumnIfMissing(column: string, def: string) {
+  const cols = db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${def}`);
+}
+addTaskColumnIfMissing('lease_until', 'TEXT');
+addTaskColumnIfMissing('lease_owner', 'TEXT');
+addTaskColumnIfMissing('params', 'TEXT');
+addTaskColumnIfMissing('public_only', 'INTEGER NOT NULL DEFAULT 0');
+addTaskColumnIfMissing('cancel_requested', 'INTEGER NOT NULL DEFAULT 0');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS task_artifacts (
+    task_id TEXT NOT NULL,
+    step_name TEXT NOT NULL,
+    artifact TEXT NOT NULL,
+    PRIMARY KEY (task_id, step_name)
+  );
+`);
+
 export interface TaskStep {
   name: string;
   status: 'pending' | 'running' | 'done' | 'failed';
   /** 中间产物摘要：前端展开步骤时展示（阅读笔记、数据发现等） */
   note?: string;
 }
+
 
 export interface TaskRow {
   id: string;
@@ -218,9 +249,9 @@ function rowToTask(row: any): TaskRow {
   };
 }
 
-export function createTaskRow(id: string, type: string, title: string, owner: string, steps: TaskStep[]): void {
-  db.prepare('INSERT INTO tasks (id, type, title, owner, steps) VALUES (?, ?, ?, ?, ?)')
-    .run(id, type, title, owner, JSON.stringify(steps));
+export function createTaskRow(id: string, type: string, title: string, owner: string, steps: TaskStep[], params: Record<string, unknown>, publicOnly: boolean): void {
+  db.prepare('INSERT INTO tasks (id, type, title, owner, steps, params, public_only) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, type, title, owner, JSON.stringify(steps), JSON.stringify(params), publicOnly ? 1 : 0);
 }
 
 export function getTaskRow(id: string, owner: string): TaskRow | undefined {
@@ -243,7 +274,68 @@ export function finishTaskRow(id: string, status: 'done' | 'failed' | 'cancelled
 }
 
 export function deleteTaskRow(id: string, owner: string): boolean {
+  db.prepare('DELETE FROM task_artifacts WHERE task_id = ?').run(id);
   return db.prepare('DELETE FROM tasks WHERE id = ? AND owner = ?').run(id, owner).changes > 0;
+}
+
+/* ---- v2：租约 / 取消标记 / 断点产物 ---- */
+
+/** 原子抢租约：仅当任务 running 且租约空闲/过期/是自己持有（续租）时成功 */
+export function acquireTaskLease(id: string, holder: string, seconds: number): boolean {
+  const r = db.prepare(`
+    UPDATE tasks SET lease_until = datetime('now', '+' || ? || ' seconds'), lease_owner = ?
+    WHERE id = ? AND status = 'running'
+      AND (lease_until IS NULL OR lease_until < datetime('now') OR lease_owner = ?)
+  `).run(seconds, holder, id, holder);
+  return r.changes > 0;
+}
+
+/** 心跳续租：只有当前持有者能续；返回 false = 租约已易主（本执行方应立即中止） */
+export function renewTaskLease(id: string, holder: string, seconds: number): boolean {
+  const r = db.prepare(`
+    UPDATE tasks SET lease_until = datetime('now', '+' || ? || ' seconds')
+    WHERE id = ? AND lease_owner = ? AND status = 'running'
+  `).run(seconds, id, holder);
+  return r.changes > 0;
+}
+
+export function releaseTaskLease(id: string, holder: string): void {
+  db.prepare("UPDATE tasks SET lease_until = NULL, lease_owner = NULL WHERE id = ? AND lease_owner = ?")
+    .run(id, holder);
+}
+
+export function isTaskLeaseHolder(id: string, holder: string): boolean {
+  const row = db.prepare('SELECT lease_owner FROM tasks WHERE id = ?').get(id) as { lease_owner: string | null } | undefined;
+  return row?.lease_owner === holder;
+}
+
+/** 跨节点取消：任务不在本进程时落标记，执行方心跳轮询到后自行中止 */
+export function requestTaskCancel(id: string): boolean {
+  return db.prepare("UPDATE tasks SET cancel_requested = 1 WHERE id = ? AND status = 'running'").run(id).changes > 0;
+}
+
+export function isTaskCancelRequested(id: string): boolean {
+  const row = db.prepare('SELECT cancel_requested FROM tasks WHERE id = ?').get(id) as { cancel_requested: number } | undefined;
+  return !!row?.cancel_requested;
+}
+
+/** 重启接管候选：running 且租约空闲/过期（前任执行方确实不在了） */
+export function listInterruptedTaskRows(): { id: string; type: string; owner: string; params: string | null; public_only: number; steps: string }[] {
+  return db.prepare(`
+    SELECT id, type, owner, params, public_only, steps FROM tasks
+    WHERE status = 'running' AND (lease_until IS NULL OR lease_until < datetime('now'))
+  `).all() as any[];
+}
+
+/** 步骤产物读写（steps JSON 保持精简给前端轮询，产物单独存） */
+export function saveTaskArtifact(taskId: string, stepName: string, artifact: string): void {
+  db.prepare('INSERT OR REPLACE INTO task_artifacts (task_id, step_name, artifact) VALUES (?, ?, ?)')
+    .run(taskId, stepName, artifact);
+}
+
+export function getTaskArtifacts(taskId: string): Map<string, string> {
+  const rows = db.prepare('SELECT step_name, artifact FROM task_artifacts WHERE task_id = ?').all(taskId) as { step_name: string; artifact: string }[];
+  return new Map(rows.map((r) => [r.step_name, r.artifact]));
 }
 
 /* ==================== 数据集（阅读数据）====================

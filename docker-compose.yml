@@ -1,13 +1,38 @@
 services:
+  # ---- PostgreSQL + pgvector：向量存储 + 长任务租约仲裁 ----
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: wenwen
+      POSTGRES_USER: wenwen
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 里设置 POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # 向量数据持久化：容器重建不丢
+    # 只对本机暴露（5432 不上公网），应用走内部网络
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wenwen -d wenwen"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   wenwen:
     build: .
     ports:
       - "3001:3001"
-    # 数据持久化：容器重建/升级镜像，会话和小说向量不丢
+    # 数据持久化：SQLite（会话/任务/数据集）+ 上传的 txt 等仍在 /app/data
     volumes:
       - ./data:/app/data
     env_file:
       - .env
     environment:
       - PORT=3001
+      # 应用与 db 走 compose 内部网络，凭据只在内网流转
+      - DATABASE_URL=postgresql://wenwen:${POSTGRES_PASSWORD}@db:5432/wenwen
+    depends_on:
+      db:
+        condition: service_healthy   # Postgres 就绪后再起应用（启动时会连库建表）
     restart: unless-stopped
+
+volumes:
+  pgdata: {}

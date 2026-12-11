@@ -26,7 +26,7 @@ async function main() {
   for (const c of cases) {
     const b = c.book ?? globalBook;
     if (b) c.book = b;
-    if (c.book && !bookIds.has(c.book)) bookIds.set(c.book, getNovelByTitle(c.book)?.id);
+    if (c.book && !bookIds.has(c.book)) bookIds.set(c.book, (await getNovelByTitle(c.book))?.id);
   }
   for (const [b, id] of bookIds) if (!id) console.error(`⚠️ 书《${b}》不在库中，相关用例将退化为全池检索`);
 

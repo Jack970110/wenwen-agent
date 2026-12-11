@@ -96,7 +96,7 @@ export async function buildSummaryLayer(
     onProgress?.(done, total);
   });
   chapterSummaryChunks.sort((a, b) => a.globalChapter - b.globalChapter);
-  insertChunks(novelId, chapterSummaryChunks, 1);
+  await insertChunks(novelId, chapterSummaryChunks, 1);
   const tChapter = Date.now();
   summaryLog.info({ ms: Date.now() - t0, done: chapterSummaryChunks.length, totalChapters: chapterGroups.length, skipped }, '章摘要完成');
 
@@ -122,7 +122,7 @@ export async function buildSummaryLayer(
       onProgress?.(++done, total);
     });
     segmentChunks.sort((a, b) => a.globalChapter - b.globalChapter);
-    insertChunks(novelId, segmentChunks, 2);
+    await insertChunks(novelId, segmentChunks, 2);
     segmentCount = segmentChunks.length;
     segmentTexts = segmentChunks.map((c) => c.text);
   }
@@ -190,6 +190,6 @@ export async function generateBookSummary(
     maxRetries: 3,
   });
   const summary = result.text.trim();
-  setNovelBookSummary(novelId, summary);
+  await setNovelBookSummary(novelId, summary);
   return summary;
 }

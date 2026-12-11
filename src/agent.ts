@@ -31,27 +31,29 @@ export interface FocusInfo {
 /**
  * Agent 的"大脑"：系统提示词决定它扮演什么角色、按什么流程工作。
  * 动态部分：已入库小说清单（让模型知道可检索什么）+ 聚焦小说（前端选择器传入）。
+ * 小说清单由请求层异步预取后传入（store 已迁 pgvector，不再有同步查询）。
  */
-function buildSystemPrompt(focus?: FocusInfo): string {
-  const novels = listNovels('admin');
-  const novelList = novels.length
-    ? novels
-        .map((n: any) => {
-          let scale = '';
-          try {
-            const meta = n.meta ? JSON.parse(n.meta) : null;
-            if (meta?.totalChapters) {
-              const wan = Math.round(meta.totalChars / 10000);
-              scale = meta.structureType === 'section'
-                ? `（${meta.totalChapters}段/${wan}万字，无章节结构的文档）`
-                : `（${meta.totalChapters}章/${wan}万字）`;
-            }
-          } catch { /* meta 解析失败不影响列表 */ }
-          return `《${n.title}》${scale}`;
-        })
-        .join('、')
-    : '（暂无）';
+export async function buildNovelListForPrompt(): Promise<string> {
+  const novels = await listNovels('admin');
+  if (!novels.length) return '（暂无）';
+  return novels
+    .map((n: any) => {
+      let scale = '';
+      try {
+        const meta = n.meta ? JSON.parse(n.meta) : null;
+        if (meta?.totalChapters) {
+          const wan = Math.round(meta.totalChars / 10000);
+          scale = meta.structureType === 'section'
+            ? `（${meta.totalChapters}段/${wan}万字，无章节结构的文档）`
+            : `（${meta.totalChapters}章/${wan}万字）`;
+        }
+      } catch { /* meta 解析失败不影响列表 */ }
+      return `《${n.title}》${scale}`;
+    })
+    .join('、');
+}
 
+function buildSystemPrompt(focus: FocusInfo | undefined, novelList: string): string {
   let focusLine = '';
   if (focus?.tier === 'T1' && focus.fullText) {
     // T1 微型书：全文已注入，检索工具对该书无意义
@@ -107,11 +109,11 @@ const MODEL_DEEP = process.env.MODEL_DEEP || 'glm-z1-flash';
 export function runAgent(
   messages: ModelMessage[],
   abortSignal?: AbortSignal,
-  opts: { deep?: boolean; retrievalOnly?: boolean; focus?: FocusInfo } = {},
+  opts: { deep?: boolean; retrievalOnly?: boolean; focus?: FocusInfo; novels?: string } = {},
 ) {
   const result = streamText({
     model: zhipu(opts.deep ? MODEL_DEEP : MODEL_FAST),
-    system: buildSystemPrompt(opts.focus),
+    system: buildSystemPrompt(opts.focus, opts.novels ?? '（暂无）'),
     messages,
     abortSignal,
     maxRetries: 5, // 免费模型高峰期限流（429），多给几次退避重试的机会

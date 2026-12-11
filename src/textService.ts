@@ -36,8 +36,8 @@ function dedupeOverlap(chunks: string[]): string {
 }
 
 /** 按章取正文：优先 chunks level 0；没有块（T1）用 full_text 现场重切 */
-function loadChapterTexts(novelId: string): { no: number; label: string; text: string }[] {
-  const rows = getChapterTextRows(novelId);
+async function loadChapterTexts(novelId: string): Promise<{ no: number; label: string; text: string }[]> {
+  const rows = await getChapterTextRows(novelId);
 
   if (rows.length) {
     // 同章多块聚合：块序即原文序，按 chapter 标签分组
@@ -50,7 +50,7 @@ function loadChapterTexts(novelId: string): { no: number; label: string; text: s
     return [...byChapter.entries()].map(([label, list], i) => ({ no: i + 1, label, text: dedupeOverlap(list) }));
   }
 
-  const full = getNovelFullText(novelId);
+  const full = await getNovelFullText(novelId);
   if (!full) return [];
   return chunkNovel(full).map((c) => ({ no: c.globalChapter, label: c.chapterLabel, text: stripSourcePrefix(c.text) }));
 }
@@ -104,14 +104,14 @@ export interface TextSignals {
 }
 
 /** 按全局章号取单章原文（模型研判的定向细读工具；超长截断防上下文爆炸） */
-export function getChapterText(
+export async function getChapterText(
   novelTitle: string,
   no: number,
   maxChars = 9000,
-): { error: string } | { label: string; text: string; truncated: boolean } {
-  const novel = getNovelByTitle(novelTitle);
+): Promise<{ error: string } | { label: string; text: string; truncated: boolean }> {
+  const novel = await getNovelByTitle(novelTitle);
   if (!novel) return { error: `知识库中没有《${novelTitle}》` };
-  const chapters = loadChapterTexts(novel.id);
+  const chapters = await loadChapterTexts(novel.id);
   const target = chapters[no - 1];
   if (!target) return { error: `《${novelTitle}》没有第 ${no} 章（共 ${chapters.length} 章）` };
   const truncated = target.text.length > maxChars;
@@ -119,12 +119,12 @@ export function getChapterText(
   return { label: target.label, text: truncated ? target.text.slice(0, maxChars) : target.text, truncated };
 }
 
-export function getTextSignals(novelTitle: string): TextSignals | { error: string } {
-  const novel = getNovelByTitle(novelTitle);
+export async function getTextSignals(novelTitle: string): Promise<TextSignals | { error: string }> {
+  const novel = await getNovelByTitle(novelTitle);
   if (!novel) return { error: `知识库中没有《${novelTitle}》` };
-  const meta = getNovelMeta(novel.id);
+  const meta = await getNovelMeta(novel.id);
 
-  const chapters = loadChapterTexts(novel.id).map((c) => chapterSignal(c.no, c.label, c.text));
+  const chapters = (await loadChapterTexts(novel.id)).map((c) => chapterSignal(c.no, c.label, c.text));
   if (!chapters.length) return { error: `《${novelTitle}》没有可分析的文本（未入库或空文档）` };
 
   const totalChars = chapters.reduce((s, c) => s + c.chars, 0);

@@ -6,7 +6,7 @@ import { setCookie, getCookie } from 'hono/cookie';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { type ModelMessage, streamText } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { runAgent, type FocusInfo } from './agent.js';
+import { runAgent, buildNovelListForPrompt, type FocusInfo } from './agent.js';
 import { appendMessage, checkChatLimits, claimGuestSessions, cleanupStaleGuestSessions, createSession, deleteSession, getMessages, getSessionFocus, getSessionMeta, listSessions, sessionExists, setSessionFocus, type StoredMessage } from './db.js';
 import { chunkNovel } from './rag/chunker.js';
 import { listNovels, deleteNovel, getNovelByTitle, getNovelMeta, getNovelFullText, getNovelBookSummary, backfillAllMissingMeta, setNovelOwner } from './rag/store.js';
@@ -142,7 +142,10 @@ app.post('/api/chat', async (c: Context) => {
   }
   // 聚焦小说：请求参数优先（兼容旧客户端），否则读会话上绑定的值
   // 游客只能聚焦公开演示库；绑定书不存在时退化为全库检索
-  const focus = resolveFocus(c, novelTitle, sessionId, owner);
+  const [focus, novelList] = await Promise.all([
+    resolveFocus(c, novelTitle, sessionId, owner),
+    buildNovelListForPrompt(),
+  ]);
   const userMsg: StoredMessage = {
     id: crypto.randomUUID(),
     role: 'user',
@@ -196,28 +199,87 @@ app.post('/api/chat', async (c: Context) => {
 
       await ragScope.run({ onlyPublic, tier: focus?.tier, fullText: focus?.fullText }, async () => {
         if (deep) {
-        /**
-         * 两阶段深度模式（绕过智谱 Z1 流式工具调用的接口缺陷）：
-         * 阶段 1：快模型跑 Agent loop 完成工具调用/检索（此链路稳定），收集检索结果
-         * 阶段 2：Z1 不带工具，基于资料做纯推理合成——"廉价模型检索、强模型合成"
-         * 例外：聚焦书为 T1 时全文已可注入，跳过阶段 1 直接 Z1 推理
-         */
-        let z1Messages: ModelMessage[] = modelInput as ModelMessage[];
-        let z1System = '你是深度分析助手。基于提供的检索资料深度思考后回答用户最后的问题。要求：提炼归纳、标注书名和章节出处、资料里没有的内容不编造、资料不足时如实说明。';
+          /**
+           * 两阶段深度模式（绕过智谱 Z1 流式工具调用的接口缺陷）：
+           * 阶段 1：快模型跑 Agent loop 完成工具调用/检索（此链路稳定），收集检索结果
+           * 阶段 2：Z1 不带工具，基于资料做纯推理合成——"廉价模型检索、强模型合成"
+           * 例外：聚焦书为 T1 时全文已可注入，跳过阶段 1 直接 Z1 推理
+           */
+          let z1Messages: ModelMessage[] = modelInput as ModelMessage[];
+          let z1System = '你是深度分析助手。基于提供的检索资料深度思考后回答用户最后的问题。要求：提炼归纳、标注书名和章节出处、资料里没有的内容不编造、资料不足时如实说明。';
 
-        if (focus?.tier === 'T1' && focus.fullText) {
-          // T1 微型书：全文直接注入，跳过检索阶段
-          await sendEvent({ type: 'status', message: '深度思考中…' });
-          z1Messages = [
-            ...modelInput,
-            { role: 'assistant', content: `[已提供资料]\n《${focus.title}》全文：\n${focus.fullText}` },
-            { role: 'user', content: '请基于以上文档全文，深度思考后回答我之前的问题。要求提炼归纳、标注章节或段落出处。' },
-          ];
+          if (focus?.tier === 'T1' && focus.fullText) {
+            // T1 微型书：全文直接注入，跳过检索阶段
+            await sendEvent({ type: 'status', message: '深度思考中…' });
+            z1Messages = [
+              ...modelInput,
+              { role: 'assistant', content: `[已提供资料]\n《${focus.title}》全文：\n${focus.fullText}` },
+              { role: 'user', content: '请基于以上文档全文，深度思考后回答我之前的问题。要求提炼归纳、标注章节或段落出处。' },
+            ];
+          } else {
+            await sendEvent({ type: 'status', message: '检索资料中…' });
+            const fast = runAgent(modelInput as ModelMessage[], abortController.signal, { retrievalOnly: true, focus, novels: novelList });
+            const toolResults: { name: string; output: string }[] = [];
+            for await (const part of fast.fullStream) {
+              if (part.type === 'tool-call') {
+                toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input) });
+                await sendEvent({ type: 'tool-call', toolName: part.toolName, args: part.input });
+              } else if (part.type === 'tool-error') {
+                // 工具失败必须落日志：以前静默只推前端，线上排查无门
+                chatLog.error({ tool: part.toolName, err: String(part.error).slice(0, 300) }, '工具执行失败');
+                toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input ?? ''), error: true });
+                await sendEvent({ type: 'tool-error', toolName: part.toolName, error: String(part.error) });
+              } else if (part.type === 'tool-result') {
+                toolResults.push({ name: part.toolName, output: JSON.stringify(part.output).slice(0, 6000) });
+              }
+            }
+
+            await sendEvent({ type: 'status', message: '深度思考中…' });
+            const context = toolResults.length
+              ? toolResults.map((r) => `[${r.name} 检索结果]\n${r.output}`).join('\n\n')
+              : '（本轮没有检索到资料，若问题涉及知识库内容请如实说明未找到）';
+            z1Messages = [
+              ...modelInput,
+              { role: 'assistant', content: `[已完成的检索资料]\n${context}` },
+              { role: 'user', content: '请基于以上检索资料，深度思考后回答我之前的问题。' },
+            ];
+          }
+
+          // 阶段 2：Z1 纯推理合成（T1 与两阶段共用此流式输出）
+          const deepStart = Date.now();
+          let firstDeltaAt = 0;
+          let deltaCount = 0;
+          const deepResult = streamText({
+            model: zhipuDeep(process.env.MODEL_DEEP || 'glm-z1-flash'),
+            system: z1System,
+            messages: z1Messages,
+            abortSignal: abortController.signal,
+            maxRetries: 5,
+          });
+          for await (const part of deepResult.fullStream) {
+            if (part.type === 'reasoning-delta') {
+              if (!firstDeltaAt) firstDeltaAt = Date.now();
+              deltaCount++;
+              await sendEvent({ type: 'reasoning-delta', text: part.text });
+            } else if (part.type === 'text-delta') {
+              if (!firstDeltaAt) firstDeltaAt = Date.now();
+              deltaCount++;
+              assistantText += part.text;
+              await sendEvent({ type: 'text-delta', text: part.text });
+            }
+          }
+          chatLog.info(
+            {
+              deltas: deltaCount,
+              firstDeltaMs: firstDeltaAt ? firstDeltaAt - deepStart : null,
+              totalMs: Date.now() - deepStart,
+            },
+            '深度模式 Z1 阶段2 流式统计（首延迟 ≪ 总耗时则为真流式）',
+          );
         } else {
-          await sendEvent({ type: 'status', message: '检索资料中…' });
-          const fast = runAgent(modelInput as ModelMessage[], abortController.signal, { retrievalOnly: true, focus });
-          const toolResults: { name: string; output: string }[] = [];
-          for await (const part of fast.fullStream) {
+          const result = runAgent(modelInput as ModelMessage[], abortController.signal, { focus, novels: novelList });
+
+          for await (const part of result.fullStream) {
             if (part.type === 'tool-call') {
               toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input) });
               await sendEvent({ type: 'tool-call', toolName: part.toolName, args: part.input });
@@ -226,71 +288,12 @@ app.post('/api/chat', async (c: Context) => {
               chatLog.error({ tool: part.toolName, err: String(part.error).slice(0, 300) }, '工具执行失败');
               toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input ?? ''), error: true });
               await sendEvent({ type: 'tool-error', toolName: part.toolName, error: String(part.error) });
-            } else if (part.type === 'tool-result') {
-              toolResults.push({ name: part.toolName, output: JSON.stringify(part.output).slice(0, 6000) });
+            } else if (part.type === 'text-delta') {
+              assistantText += part.text;
+              await sendEvent({ type: 'text-delta', text: part.text });
             }
           }
-
-          await sendEvent({ type: 'status', message: '深度思考中…' });
-          const context = toolResults.length
-            ? toolResults.map((r) => `[${r.name} 检索结果]\n${r.output}`).join('\n\n')
-            : '（本轮没有检索到资料，若问题涉及知识库内容请如实说明未找到）';
-          z1Messages = [
-            ...modelInput,
-            { role: 'assistant', content: `[已完成的检索资料]\n${context}` },
-            { role: 'user', content: '请基于以上检索资料，深度思考后回答我之前的问题。' },
-          ];
         }
-
-        // 阶段 2：Z1 纯推理合成（T1 与两阶段共用此流式输出）
-        const deepStart = Date.now();
-        let firstDeltaAt = 0;
-        let deltaCount = 0;
-        const deepResult = streamText({
-          model: zhipuDeep(process.env.MODEL_DEEP || 'glm-z1-flash'),
-          system: z1System,
-          messages: z1Messages,
-          abortSignal: abortController.signal,
-          maxRetries: 5,
-        });
-        for await (const part of deepResult.fullStream) {
-          if (part.type === 'reasoning-delta') {
-            if (!firstDeltaAt) firstDeltaAt = Date.now();
-            deltaCount++;
-            await sendEvent({ type: 'reasoning-delta', text: part.text });
-          } else if (part.type === 'text-delta') {
-            if (!firstDeltaAt) firstDeltaAt = Date.now();
-            deltaCount++;
-            assistantText += part.text;
-            await sendEvent({ type: 'text-delta', text: part.text });
-          }
-        }
-        chatLog.info(
-          {
-            deltas: deltaCount,
-            firstDeltaMs: firstDeltaAt ? firstDeltaAt - deepStart : null,
-            totalMs: Date.now() - deepStart,
-          },
-          '深度模式 Z1 阶段2 流式统计（首延迟 ≪ 总耗时则为真流式）',
-        );
-      } else {
-        const result = runAgent(modelInput as ModelMessage[], abortController.signal, { focus });
-
-        for await (const part of result.fullStream) {
-          if (part.type === 'tool-call') {
-            toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input) });
-            await sendEvent({ type: 'tool-call', toolName: part.toolName, args: part.input });
-          } else if (part.type === 'tool-error') {
-            // 工具失败必须落日志：以前静默只推前端，线上排查无门
-            chatLog.error({ tool: part.toolName, err: String(part.error).slice(0, 300) }, '工具执行失败');
-            toolEvents.push({ name: part.toolName, args: JSON.stringify(part.input ?? ''), error: true });
-            await sendEvent({ type: 'tool-error', toolName: part.toolName, error: String(part.error) });
-          } else if (part.type === 'text-delta') {
-            assistantText += part.text;
-            await sendEvent({ type: 'text-delta', text: part.text });
-          }
-        }
-      }
       }); // ragScope.run：工具执行层的检索边界只在请求作用域内生效
 
       appendMessage(sessionId, owner, {
@@ -372,7 +375,7 @@ app.patch('/api/sessions/:id/focus', async (c: Context) => {
   const { novelTitle } = (await c.req.json()) as { novelTitle?: string | null };
   const title = novelTitle?.trim() || null;
   if (title) {
-    const novel = getNovelByTitle(title);
+    const novel = await getNovelByTitle(title);
     const publicOk = !c.get('isAdmin') ? novel?.owner === 'public' : !!novel;
     if (!publicOk) return c.json({ error: '知识库中没有该文档' }, 400);
   }
@@ -382,20 +385,20 @@ app.patch('/api/sessions/:id/focus', async (c: Context) => {
 
 /** 聚焦小说解析：请求参数优先，其次会话绑定值；游客仅限公开库，失效则退化为全库。
  *  返回 FocusInfo（含体量级别与 T1 全文），供提示词注入与深度模式分支使用 */
-function resolveFocus(c: Context, paramTitle: string | undefined, sessionId: string, owner: string): FocusInfo | undefined {
+async function resolveFocus(c: Context, paramTitle: string | undefined, sessionId: string, owner: string): Promise<FocusInfo | undefined> {
   const candidates = [paramTitle, getSessionFocus(sessionId, owner)].filter(Boolean) as string[];
   for (const title of candidates) {
-    const novel = getNovelByTitle(title);
+    const novel = await getNovelByTitle(title);
     if (novel && (c.get('isAdmin') || novel.owner === 'public')) {
-      const meta = getNovelMeta(novel.id);
+      const meta = await getNovelMeta(novel.id);
       // 兜底：分级功能上线前入库的书 meta 里没有 tier——按字数重算而不是猜 T2，
       // 否则百万字体量的存量书永远走不到 T4 的查询分解/多路检索
       const tier = meta?.tier ?? determineTier(meta?.totalChars ?? 0);
       return {
         title: novel.title,
         tier,
-        fullText: tier === 'T1' ? getNovelFullText(novel.id) : null,
-        bookSummary: getNovelBookSummary(novel.id) ?? undefined,
+        fullText: tier === 'T1' ? await getNovelFullText(novel.id) : null,
+        bookSummary: (await getNovelBookSummary(novel.id)) ?? undefined,
       };
     }
   }
@@ -403,7 +406,7 @@ function resolveFocus(c: Context, paramTitle: string | undefined, sessionId: str
 }
 
 /** 小说库：游客读公开演示库；上传/删除是管理员操作 */
-app.get('/api/novels', (c: Context) => c.json(listNovels(c.get('adminUser') ? 'admin' : 'guest')));
+app.get('/api/novels', async (c: Context) => c.json(await listNovels(c.get('adminUser') ? 'admin' : 'guest')));
 
 app.post('/api/novels', async (c: Context) => {
   if (!c.get('isAdmin')) return c.json({ error: '需要管理员权限', needLogin: true }, 401);
@@ -418,10 +421,10 @@ app.post('/api/novels', async (c: Context) => {
 
   const raw = await file.text();
   // 指纹查重：同内容文件直接 409，不占用并发名额、不跑切块
-  const dup = findNovelByContentHash(contentHash(raw));
+  const dup = await findNovelByContentHash(contentHash(raw));
   if (dup) return c.json({ error: `该文件内容已入库（《${dup.title}》），无需重复上传` }, 409);
   // 同名查重：换行符/格式差异的副本会绕过指纹，提示确认后才放行（防问答归因歧义）
-  const sameTitle = findNovelByTitle(title);
+  const sameTitle = await findNovelByTitle(title);
   if (sameTitle && String(body.confirm ?? '') !== '1') {
     return c.json({
       error: `已有同名文档《${title}》在库。同一本书格式有差异的副本不会触发内容指纹查重，重复入库会造成问答归因歧义（建议先删除旧的或换名）。若确认是修正版要重复入库，请在确认后重试。`,
@@ -458,9 +461,9 @@ app.get('/api/novels/jobs/:id', (c: Context) => {
   return c.json(job);
 });
 
-app.delete('/api/novels/:id', (c: Context) => {
+app.delete('/api/novels/:id', async (c: Context) => {
   if (!c.get('isAdmin')) return c.json({ error: '需要管理员权限', needLogin: true }, 401);
-  return c.json({ ok: deleteNovel(c.req.param('id') as string) });
+  return c.json({ ok: await deleteNovel(c.req.param('id') as string) });
 });
 
 /** 公开/私有切换：公开后游客可在演示库中检索问答 */
@@ -468,7 +471,7 @@ app.patch('/api/novels/:id/owner', async (c: Context) => {
   if (!c.get('isAdmin')) return c.json({ error: '需要管理员权限', needLogin: true }, 401);
   const { owner } = (await c.req.json()) as { owner?: string };
   if (owner !== 'public' && owner !== 'admin') return c.json({ error: "owner 只能是 'public' 或 'admin'" }, 400);
-  const ok = setNovelOwner(c.req.param('id') as string, owner);
+  const ok = await setNovelOwner(c.req.param('id') as string, owner);
   if (!ok) return c.json({ error: '文档不存在' }, 404);
   return c.json({ ok: true, owner });
 });
@@ -477,7 +480,7 @@ app.patch('/api/novels/:id/owner', async (c: Context) => {
  * 与 /api/chat 的本质区别：受理即返回（202），过程/产物走轮询。
  * 任务按身份隔离（同会话的 owner 规则）。
  */
-import { cancelTask, deleteTask, getTask, listTasks, startTask } from './tasks/runner.js';
+import { cancelTask, deleteTask, getTask, listTasks, resumeInterruptedTasks, startTask } from './tasks/runner.js';
 import { seedBuiltinDatasets, seedShaosongDataset, listDatasets } from './datasets/store.js';
 import { autoMap, parseDataFile, normalize, FIELD_LABEL, FIELDS, type Mapping } from './datasets/parse.js';
 import { createDatasetRow, deleteDatasetRow, insertChapterStats, findDatasetByName, getDatasetRow, updateDatasetRowCount, countChapterStats, setDatasetOwner } from './db.js';
@@ -620,7 +623,7 @@ app.use('*', serveStatic({ root: './frontend/dist' }));
 app.get('*', serveStatic({ path: './frontend/dist/index.html' }));
 
 seedBuiltinDatasets(); // 内置演示数据集幂等 seed（启动执行一次）
-seedShaosongDataset(); // 《绍宋》合成阅读数据（游客冷启动；书未入库时静默跳过）
+void seedShaosongDataset(); // 《绍宋》合成阅读数据（游客冷启动；书未入库时静默跳过）
 
 const port = Number(process.env.PORT) || 3001;
 serve({ fetch: app.fetch, port }, (info) => {
@@ -628,10 +631,16 @@ serve({ fetch: app.fetch, port }, (info) => {
   // TTL 成本治理：清理 7 天无活动的游客会话（管理员账号名下的不受影响）
   const removed = cleanupStaleGuestSessions(7, [...getAdminUsers().keys(), 'admin']);
   if (removed > 0) logger.info({ removed }, '已清理过期游客会话');
-  // 自愈：老版本入库的小说缺失结构元数据，从已有块回填（无需重新向量化）
-  const backfilled = backfillAllMissingMeta();
-  if (backfilled > 0) logger.info({ backfilled }, '结构元数据自愈回填完成');
-  // 自愈：进程重启会丢掉内存里的入库任务，卡在 ingesting 的是半截数据，启动时清掉
-  const stale = deleteStaleIngestNovels();
-  if (stale > 0) logger.info({ stale }, '已清理中断的入库任务（可重新上传）');
+  // 自愈与恢复（PG/异步任务统一走后台 Promise，不阻塞启动）
+  void (async () => {
+    // 自愈：老版本入库的小说缺失结构元数据，从已有块回填（无需重新向量化）
+    const backfilled = await backfillAllMissingMeta();
+    if (backfilled > 0) logger.info({ backfilled }, '结构元数据自愈回填完成');
+    // 自愈：进程重启会丢掉内存里的入库任务，卡在 ingesting 的是半截数据，启动时清掉
+    const stale = await deleteStaleIngestNovels();
+    if (stale > 0) logger.info({ stale }, '已清理中断的入库任务（可重新上传）');
+    // v2 长任务恢复：接管租约过期的 running 任务，从断点续跑（done 步骤复用落库产物）
+    const taken = await resumeInterruptedTasks();
+    if (taken > 0) logger.info({ taken }, '已接管续跑中断的长任务');
+  })().catch((err) => logger.error({ err: String(err).slice(0, 300) }, '启动自愈任务失败'));
 });

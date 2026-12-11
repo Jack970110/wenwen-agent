@@ -14,5 +14,5 @@ import { contentHash, findNovelByContentHash } from '../src/rag/store.js';
   const h1 = contentHash('hello world');
   const h2 = contentHash('hello ' + 'world');
   console.log('同内容同指纹:', h1 === h2, '| 不同内容不同指纹:', h1 !== contentHash('bye'));
-  console.log('库内查重（应返回 undefined 或已有书）:', findNovelByContentHash(h1)?.title ?? 'undefined（无同内容书）');
+  console.log('库内查重（应返回 undefined 或已有书）:', (await findNovelByContentHash(h1))?.title ?? 'undefined（无同内容书）');
 })();

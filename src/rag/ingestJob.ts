@@ -59,7 +59,7 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
   try {
     // 指纹查重：同内容文件秒拒（在切块之前，失败成本为零）
     const hash = contentHash(rawText);
-    const dup = findNovelByContentHash(hash);
+    const dup = await findNovelByContentHash(hash);
     if (dup) {
       job.status = 'error';
       job.error = `内容与已入库的《${dup.title}》重复，无需重复入库`;
@@ -78,19 +78,19 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
     ingestLog.info({ novel: job.title, tier, chunks: chunks.length, totalChars: chunks.reduce((s, c) => s + c.text.length, 0), chunkMs: Date.now() - t0 }, '切块完成，开始入库');
 
     if (tier === 'T1') {
-      const novelId = createNovel(job.title, 'admin', rawText, hash);
+      const novelId = await createNovel(job.title, 'admin', rawText, hash);
       job.novelId = novelId;
-      saveNovelMetaFromChunks(novelId, chunks);
-      setNovelStatus(novelId, 'ready'); // T1 秒完成，直接可用
+      await saveNovelMetaFromChunks(novelId, chunks);
+      await setNovelStatus(novelId, 'ready'); // T1 秒完成，直接可用
       job.embedded = chunks.length;
       job.status = 'done';
       ingestLog.info({ novel: job.title, chars: chunks.reduce((s, c) => s + c.text.length, 0), chunkMs: Date.now() - t0 }, 'T1 入库完成（全文模式，免向量化）');
       return;
     }
 
-    const novelId = createNovel(job.title, 'admin', undefined, hash);
+    const novelId = await createNovel(job.title, 'admin', undefined, hash);
     job.novelId = novelId;
-    setNovelStatus(novelId, 'ingesting'); // 列表可见但标记"入库中"，完成后转 ready
+    await setNovelStatus(novelId, 'ingesting'); // 列表可见但标记"入库中"，完成后转 ready
 
     // 阶段 1：原文块向量化（level 0）
     // 并发批处理：embedding API 并发上限比 LLM 宽松，多路并行把长篇的
@@ -110,7 +110,7 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
       embeddedCount += batch.length;
       job.embedded = Math.min(embeddedCount, chunks.length);
     });
-    insertChunks(novelId, withVectors, 0);
+    await insertChunks(novelId, withVectors, 0);
     const tVec = Date.now();
     ingestLog.info({ novel: job.title, chunks: chunks.length, batchSize: BATCH, concurrency: EMBED_CONCURRENCY, embedMs: Date.now() - tChunk }, '向量化完成');
 
@@ -124,8 +124,8 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
       });
     }
 
-    saveNovelMetaFromChunks(novelId, chunks);
-    setNovelStatus(novelId, 'ready');
+    await saveNovelMetaFromChunks(novelId, chunks);
+    await setNovelStatus(novelId, 'ready');
     job.status = 'done';
     ingestLog.info(
       {
@@ -138,7 +138,7 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
     );
   } catch (err) {
     // 失败回滚：不留半截数据
-    if (job.novelId) deleteNovel(job.novelId);
+    if (job.novelId) await deleteNovel(job.novelId);
     job.status = 'error';
     job.error = err instanceof Error ? err.message : String(err);
     ingestLog.error({ novel: job.title, totalMs: Date.now() - t0, error: job.error }, '入库失败，已回滚');

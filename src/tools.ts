@@ -68,9 +68,10 @@ export const searchNovel = tool({
     // 按书名解析 novelId：书名不存在/无权访问时明确报错，防止模型幻觉出书名后静默全库检索
     let novelId: string | undefined;
     if (novelTitle) {
-      const novel = getNovelByTitle(novelTitle);
+      const novel = await getNovelByTitle(novelTitle);
       if (!novel || (onlyPublic && novel.owner !== 'public')) {
-        return { message: `知识库中没有《${novelTitle}》这份文档`, available: listNovels(onlyPublic ? 'guest' : 'admin').map((n) => n.title) };
+        const available = await listNovels(onlyPublic ? 'guest' : 'admin');
+        return { message: `知识库中没有《${novelTitle}》这份文档`, available: available.map((n) => n.title) };
       }
       novelId = novel.id;
     }
@@ -90,11 +91,12 @@ export const getNovelInfo = tool({
   }),
   execute: async ({ novelTitle }) => {
     const onlyPublic = ragScope.getStore()?.onlyPublic;
-    const novel = getNovelByTitle(novelTitle);
+    const novel = await getNovelByTitle(novelTitle);
     if (!novel || (onlyPublic && novel.owner !== 'public')) {
-      return { message: `知识库中没有《${novelTitle}》这份文档`, available: listNovels(onlyPublic ? 'guest' : 'admin').map((n) => n.title) };
+      const available = await listNovels(onlyPublic ? 'guest' : 'admin');
+      return { message: `知识库中没有《${novelTitle}》这份文档`, available: available.map((n) => n.title) };
     }
-    const meta = getNovelMeta(novel.id);
+    const meta = await getNovelMeta(novel.id);
     if (!meta) return { message: `《${novelTitle}》暂无结构信息（可能入库时未生成）` };
     const isSection = meta.structureType === 'section';
     return {

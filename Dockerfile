@@ -19,6 +19,7 @@
   RUN npm install --omit=dev
   COPY --from=build /app/frontend/dist ./frontend/dist
   COPY src ./src
+  COPY scripts ./scripts
   VOLUME /app/data
   EXPOSE 3001
   CMD ["npx", "tsx", "src/server.ts"]

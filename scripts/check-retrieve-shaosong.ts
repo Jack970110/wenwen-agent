@@ -3,7 +3,7 @@ import { ragScope } from '../src/rag/context.js';
 import { retrieve, retrieveMulti } from '../src/rag/retrieve.js';
 import { getNovelByTitle } from '../src/rag/store.js';
 
-const novel = getNovelByTitle('绍宋');
+const novel = await getNovelByTitle('绍宋');
 if (!novel) throw new Error('绍宋 not found');
 
 await ragScope.run({ onlyPublic: false, tier: 'T4', fullText: null }, async () => {

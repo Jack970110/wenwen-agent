@@ -63,12 +63,12 @@ function syntheticStats(chapterLabels: string[], chapterChars: number[]): StatRo
  * 名字「绍宋-阅读数据」经 resolveDataset 归一化可自动匹配同名小说（交叉归因联动）。
  * 绍宋未入库时跳过——新环境先入库书，重启服务即补 seed。
  */
-export function seedShaosongDataset(): void {
+export async function seedShaosongDataset(): Promise<void> {
   const NAME = '绍宋-阅读数据';
   if (findDatasetByName(NAME)) return;
-  const novel = getNovelByTitle('绍宋');
+  const novel = await getNovelByTitle('绍宋');
   if (!novel) return;
-  const textRows = getChapterTextRows(novel.id);
+  const textRows = await getChapterTextRows(novel.id);
   if (!textRows.length) return;
 
   const strip = (t: string) => {

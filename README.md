@@ -24,10 +24,10 @@ AI Agent 服务，目前两条主线：知识库语义问答（RAG，小说/文�
 │  └─ 会话隔离(游客/管理员) + 日限额/IP限频 + 错误分类降级               │
 └───────────────────────────────┬───────────────────────────────────────┘
                                 ▼
-          SQLite(data卷) · 智谱 GLM · 硅基流动 bge-m3/reranker
+          PostgreSQL(pgvector) + SQLite(业务) · 智谱 GLM · 硅基流动 bge-m3/reranker
 ```
 
-技术栈：Node.js + TypeScript + Vercel AI SDK + Vue3/Pinia/Vite + Hono + SQLite(node:sqlite) + pino + MCP 官方 SDK
+技术栈：Node.js + TypeScript + Vercel AI SDK + Vue3/Pinia/Vite + Hono + PostgreSQL(pgvector) + SQLite(node:sqlite 业务数据) + pino + MCP 官方 SDK
 
 ## 功能
 
@@ -155,7 +155,7 @@ src/
 │   ├── summaries.ts    多级摘要层：章摘要(level 1)/段落摘要(level 2)/全书梗概(book_summary)
 │   ├── summarize.ts    LLM 摘要调用（批量 4 章/次 + 占位词质量校验）
 │   ├── tier.ts         T1-T4 体量分级（阈值 env 可覆盖）
-│   ├── store.ts        向量存储（SQLite + 暴力余弦，块数上万再迁 pgvector）+ 结构元数据 + 指纹去重
+│   ├── store.ts        向量存储（PostgreSQL + pgvector，HNSW 索引 + <=> 余弦距离）+ 结构元数据 + 指纹去重
 │   ├── ingestJob.ts    异步入库任务队列（状态机/分段耗时日志/并发上限/失败回滚）
 │   ├── util.ts         mapPool 并发池 + env 解析
 │   └── context.ts      AsyncLocalStorage 请求级检索边界
@@ -174,7 +174,7 @@ data/                   数据卷：会话库 + 向量库 + 评测集 + 示例�
 
 ## 小说体量分级标准（T1-T4，自适应处理策略）
 
-入库时按 `totalChars` 自动定级写入 meta，查询按级别路由。分级影响处理管道，不影响存储引擎（SQLite 统一，level 列区分节点类型）。
+入库时按 `totalChars` 自动定级写入 meta，查询按级别路由。分级影响处理管道，不影响存储引擎（chunks 表统一，level 列区分节点类型）。
 
 | 级别 | 体量 | 入库动作 | 查询动作 | 阈值依据 |
 |---|---|---|---|---|
@@ -261,7 +261,7 @@ CLI（`npm run ingest`）与 Web 上传（`ingestJob.ts` 异步任务）走同�
 
 待做：
 
-- [ ] 检索性能阶梯（T4 触发，账本已算清）：瓶颈排序 = JSON 解析 > 余弦计算；先内存缓存向量（撑到 5-10 万块），全库 10 万块级或并发写竞争时再全站迁移 PostgreSQL+pgvector；T2/T3 阶段不提前迁移
+- [x] 向量存储迁移 PostgreSQL+pgvector（2026-12：HNSW 索引 + <=> 余弦距离替代 JSON 文本 + 暴力扫描；多节点部署前提）
 - [ ] 通用数据分析剧本（genericAnalysis，构想）：任意 CSV/xlsx 上传即分析。分层：确定性画像层（纯代码：列类型推断、分布/缺失/相关性、分组聚合、异常值）→ LLM 语义层（看列名+画像+样本判断数据含义与值得分析的角度，可多轮 function calling 调"分组统计/过滤/再画像"原语深挖）→ 报告合成（结论必须引用计算数字，模型挂了降级纯画像摘要）。存储需新增通用宽表，走 runner 注册新剧本，平台层零改动
 - [ ] 摘要层增量重生成：当前是批处理一次性生成（对齐 VikingDB 的增量演化能力）；被内容过滤跳过的章支持定向补跑
 - [ ] 大文件上传体验优化（分片）

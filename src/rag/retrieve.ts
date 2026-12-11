@@ -31,7 +31,7 @@ export async function retrieve(query: string, topK = 3, novelId?: string): Promi
   const [vector] = await embed([query]);
   // 游客请求只扫公开演示库（作用域由 HTTP 层通过 ALS 设置）
   const onlyPublic = ragScope.getStore()?.onlyPublic;
-  const candidates = searchNovelChunks(vector, CANDIDATES, novelId, onlyPublic);
+  const candidates = await searchNovelChunks(vector, CANDIDATES, novelId, onlyPublic);
   if (candidates.length === 0) return [];
 
   try {

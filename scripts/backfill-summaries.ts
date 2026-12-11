@@ -20,9 +20,9 @@ if (!title) {
   process.exit(1);
 }
 
-const novel = getNovelByTitle(title);
+const novel = await getNovelByTitle(title);
 if (!novel) throw new Error(`知识库中没有《${title}》`);
-const meta = getNovelMeta(novel.id);
+const meta = await getNovelMeta(novel.id);
 if (!meta) throw new Error('该书没有结构元数据，请先跑服务端启动自愈或 npm run ingest 重新入库');
 
 // 已有摘要层则跳过（幂等：重跑只补缺）
@@ -39,7 +39,7 @@ if (tier !== 'T3' && tier !== 'T4') {
 }
 
 if (!meta.tier || meta.tier !== tier) {
-  updateNovelMeta(novel.id, { ...meta, tier });
+  await updateNovelMeta(novel.id, { ...meta, tier });
   console.log('✅ meta.tier 已补写');
 }
 

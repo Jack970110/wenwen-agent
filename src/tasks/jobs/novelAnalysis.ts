@@ -41,29 +41,31 @@ function compactSignals(s: TextSignals) {
 export async function runNovelAnalysis(ctx: JobContext): Promise<string> {
   const novelTitle = (ctx.params.novelTitle as string) || '';
   // 游客边界：只许分析公开库的书（画像/读原文走直查，绕过检索作用域，必须在这里拦）
-  const target = getNovelByTitle(novelTitle);
+  const target = await getNovelByTitle(novelTitle);
   if (target && ctx.publicOnly && target.owner !== 'public') throw new Error('没有权限分析该小说');
   // 交叉归因的数据集：UI 显式选择优先，没选则保守自动匹配（唯一候选才采用）
   const dataset = resolveDataset(novelTitle, ctx.owner, ctx.params.datasetName as string | undefined);
   const datasetName = dataset?.name;
 
   return ragScope.run({ onlyPublic: ctx.publicOnly, tier: 'T2' }, async () => {
-    // ---- 步骤 1：文本画像（确定性统计）----
-    await ctx.beginStep('生成文本画像');
-    if (ctx.signal.aborted) throw new Error('cancelled');
-    const signals = getTextSignals(novelTitle);
-    if ('error' in signals) throw new Error(signals.error);
-    await ctx.finishStep(
-      `${signals.totalChapters} 章 / ${signals.totalChars} 字（${signals.tier}），全书对话占比 ${(signals.dialogueRatio * 100).toFixed(1)}%，` +
-      `章长变异系数 ${signals.chapterLenCV}，对话异常章 ${signals.dialogueOutliers.length} 个`,
-    );
+    // ---- 步骤 1：文本画像（确定性统计；断点感知：重启后直接复用落库产物）----
+    const signals = await ctx.resume<TextSignals>('生成文本画像', async () => {
+      if (ctx.signal.aborted) throw new Error('cancelled');
+      const s = await getTextSignals(novelTitle);
+      if ('error' in s) throw new Error(s.error);
+      return {
+        value: s,
+        note: `${s.totalChapters} 章 / ${s.totalChars} 字（${s.tier}），全书对话占比 ${(s.dialogueRatio * 100).toFixed(1)}%，` +
+          `章长变异系数 ${s.chapterLenCV}，对话异常章 ${s.dialogueOutliers.length} 个`,
+      };
+    });
 
-    // ---- 步骤 2：模型研判（agent loop，模型驱动）----
-    await ctx.beginStep('编辑标准研判');
-    if (ctx.signal.aborted) throw new Error('cancelled');
-    const novel = getNovelByTitle(novelTitle);
+    // ---- 步骤 2：模型研判（agent loop，模型驱动；重跑成本高 → 断点复用研判笔记）----
+    const findingsText = await ctx.resume<string>('编辑标准研判', async () => {
+      if (ctx.signal.aborted) throw new Error('cancelled');
+      const novel = await getNovelByTitle(novelTitle);
 
-    const findings = await generateText({
+      const findings = await generateText({
       model: zhipu(process.env.MODEL_FAST || 'glm-4-flash'),
       abortSignal: ctx.signal,
       maxRetries: 2,
@@ -112,52 +114,55 @@ export async function runNovelAnalysis(ctx: JobContext): Promise<string> {
         }),
       },
     });
-    await ctx.finishStep(`研判笔记 ${findings.text.length} 字（${(findings.steps as unknown[] | undefined)?.length ?? 0} 轮工具循环）`);
+    return {
+      value: findings.text,
+      note: `研判笔记 ${findings.text.length} 字（${(findings.steps as unknown[] | undefined)?.length ?? 0} 轮工具循环）`,
+    };
+    });
 
-    // ---- 步骤 3：合成报告（可带阅读数据交叉归因）----
-    await ctx.beginStep('生成分析报告');
-    if (ctx.signal.aborted) throw new Error('cancelled');
-    let dataBrief = '';
-    let linkedNote = '';
-    if (datasetName) {
-      linkedNote = dataset.how === 'explicit' ? `已关联数据集「${datasetName}」（用户指定）` : `已自动匹配数据集「${datasetName}」`;
-      const chapters = signals.chapters;
-      const trend = analyzeTrendData(chapters[0].no, chapters[chapters.length - 1].no, datasetName) as any;
-      if (!trend.error) {
-        dataBrief =
-          `\n\n# 阅读数据交叉信号（数据集「${datasetName}」）\n` +
-          `完读率最低：${trend.lowestFinishRate?.chapter}（${trend.lowestFinishRate?.rate}）；` +
-          `追更流失章节：${(trend.chaptersLosingFollowers ?? []).map((c: any) => `${c.chapter}(${c.netFollow7d})`).join('、') || '无'}` +
-          `；阅读人数变化 ${trend.readerChangePercent}%。请把数据异常点与你的文本研判相互印证（章号可能不完全对齐，按章节标注核对）。`;
+    // ---- 步骤 3：合成报告（可带阅读数据交叉归因；断点复用最终报告）----
+    const markdown = await ctx.resume<string>('生成分析报告', async () => {
+      if (ctx.signal.aborted) throw new Error('cancelled');
+      let dataBrief = '';
+      if (datasetName) {
+        const chapters = signals.chapters;
+        const trend = analyzeTrendData(chapters[0].no, chapters[chapters.length - 1].no, datasetName) as any;
+        if (!trend.error) {
+          dataBrief =
+            `\n\n# 阅读数据交叉信号（数据集「${datasetName}」）\n` +
+            `完读率最低：${trend.lowestFinishRate?.chapter}（${trend.lowestFinishRate?.rate}）；` +
+            `追更流失章节：${(trend.chaptersLosingFollowers ?? []).map((c: any) => `${c.chapter}(${c.netFollow7d})`).join('、') || '无'}` +
+            `；阅读人数变化 ${trend.readerChangePercent}%。请把数据异常点与你的文本研判相互印证（章号可能不完全对齐，按章节标注核对）。`;
+        }
       }
-    } else if (ctx.params.datasetName) {
-      linkedNote = `指定的数据集「${ctx.params.datasetName}」不存在，本次为纯文本分析`;
-    }
-    let markdown: string;
-    try {
-      const report = await generateText({
-        model: zhipu(process.env.MODEL_FAST || 'glm-4-flash'),
-        abortSignal: ctx.signal,
-        maxRetries: 2,
-        system:
-          '你是网文数据分析师。基于编辑研判笔记' + (dataBrief ? '和阅读数据交叉信号' : '') +
-          '，输出一份简明的 markdown 作品分析报告：\n## 作品概览\n## 亮点\n## 问题诊断（逐条：现象 + 章节证据）\n## 修改建议（3 条以内）\n' +
-          '要求：结论先行、标注章节出处、笔记里没有的内容不编造。',
-        prompt: `# 编辑研判笔记\n${findings.text}\n${dataBrief ? `# 数据交叉\n${dataBrief}` : ''}`,
-      });
-      markdown = report.text;
-    } catch (err) {
-      // 降级：模型挂了/没配 key，报告退回研判笔记 + 画像结论——任务仍然成功
-      markdown = [
-        '# 小说文本分析报告（数据摘要版）', '',
-        `> 注：报告合成步骤失败（${err instanceof Error ? err.message.slice(0, 80) : '未知错误'}），以下为研判笔记与画像结论。`, '',
-        `## 文本画像`,
-        `- ${signals.totalChapters} 章 / ${signals.totalChars} 字，章均 ${signals.avgChapterChars} 字（变异系数 ${signals.chapterLenCV}）`,
-        `- 全书对话占比 ${(signals.dialogueRatio * 100).toFixed(1)}%，异常章：${signals.dialogueOutliers.map((o) => `第${o.no}章(${(o.ratio * 100).toFixed(0)}%)`).join('、') || '无'}`,
-        '', '## 编辑研判笔记', findings.text,
-      ].join('\n');
-    }
-    await ctx.finishStep(`报告 ${markdown.length} 字${linkedNote ? `（${linkedNote}）` : '（未关联阅读数据，纯文本分析）'}`);
+      const linkedNote = datasetName
+        ? (dataset?.how === 'explicit' ? `已关联数据集「${datasetName}」（用户指定）` : `已自动匹配数据集「${datasetName}」`)
+        : (ctx.params.datasetName ? `指定的数据集「${ctx.params.datasetName}」不存在，本次为纯文本分析` : '');
+      try {
+        const report = await generateText({
+          model: zhipu(process.env.MODEL_FAST || 'glm-4-flash'),
+          abortSignal: ctx.signal,
+          maxRetries: 2,
+          system:
+            '你是网文数据分析师。基于编辑研判笔记' + (dataBrief ? '和阅读数据交叉信号' : '') +
+            '，输出一份简明的 markdown 作品分析报告：\n## 作品概览\n## 亮点\n## 问题诊断（逐条：现象 + 章节证据）\n## 修改建议（3 条以内）\n' +
+            '要求：结论先行、标注章节出处、笔记里没有的内容不编造。',
+          prompt: `# 编辑研判笔记\n${findingsText}\n${dataBrief ? `# 数据交叉\n${dataBrief}` : ''}`,
+        });
+        return { value: report.text, note: `报告 ${report.text.length} 字${linkedNote ? `（${linkedNote}）` : '（未关联阅读数据，纯文本分析）'}` };
+      } catch (err) {
+        // 降级：模型挂了/没配 key，报告退回研判笔记 + 画像结论——任务仍然成功
+        const fallback = [
+          '# 小说文本分析报告（数据摘要版）', '',
+          `> 注：报告合成步骤失败（${err instanceof Error ? err.message.slice(0, 80) : '未知错误'}），以下为研判笔记与画像结论。`, '',
+          `## 文本画像`,
+          `- ${signals.totalChapters} 章 / ${signals.totalChars} 字，章均 ${signals.avgChapterChars} 字（变异系数 ${signals.chapterLenCV}）`,
+          `- 全书对话占比 ${(signals.dialogueRatio * 100).toFixed(1)}%，异常章：${signals.dialogueOutliers.map((o) => `第${o.no}章(${(o.ratio * 100).toFixed(0)}%)`).join('、') || '无'}`,
+          '', '## 编辑研判笔记', findingsText,
+        ].join('\n');
+        return { value: fallback, note: `报告 ${fallback.length} 字（降级版）` };
+      }
+    });
     return markdown;
   });
 }
