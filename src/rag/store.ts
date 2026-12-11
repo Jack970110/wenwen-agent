@@ -29,6 +29,8 @@ export const pool = new Pool({
 let schemaReady: Promise<void> | null = null;
 function ensureSchema(): Promise<void> {
   schemaReady ??= (async () => {
+    // 扩展启用也自动化：compose 的 POSTGRES_USER 是库属主，有权 CREATE EXTENSION
+    await pool.query(`CREATE EXTENSION IF NOT EXISTS vector;`);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS novels (
         id TEXT PRIMARY KEY,
