@@ -27,7 +27,7 @@ export const pool = new Pool({
 
 /** 惰性建表：首次任意查询前执行一次（服务启动/CLI/脚本均适用） */
 let schemaReady: Promise<void> | null = null;
-function ensureSchema(): Promise<void> {
+export function ensureSchema(): Promise<void> {
   schemaReady ??= (async () => {
     // 扩展启用也自动化：compose 的 POSTGRES_USER 是库属主，有权 CREATE EXTENSION
     await pool.query(`CREATE EXTENSION IF NOT EXISTS vector;`);
