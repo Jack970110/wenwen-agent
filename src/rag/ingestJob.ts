@@ -125,18 +125,21 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
       });
 
       // 阶段 3（T3/T4）：GraphRAG 实体关系抽取（输入=章摘要）。
+      // GRAPH_BUILD=0 跳过：图工具默认下线时建图只耗 LLM 额度没有消费方，要图用 graph:build 脚本单独补。
       // 失败不回滚入库：图谱是增强层，向量检索不受影响，可后续用脚本单独重建
-      try {
-        job.stage = 'graphing';
-        job.total = chunks.length;
-        await buildGraph(novelId, {
-          onProgress: (done, total) => {
-            job.embedded = done;
-            job.total = total;
-          },
-        });
-      } catch (err) {
-        ingestLog.warn({ novel: job.title, err: err instanceof Error ? err.message : String(err) }, '图谱构建失败（不影响入库，可脚本重建）');
+      if (process.env.GRAPH_BUILD !== '0') {
+        try {
+          job.stage = 'graphing';
+          job.total = chunks.length;
+          await buildGraph(novelId, {
+            onProgress: (done, total) => {
+              job.embedded = done;
+              job.total = total;
+            },
+          });
+        } catch (err) {
+          ingestLog.warn({ novel: job.title, err: err instanceof Error ? err.message : String(err) }, '图谱构建失败（不影响入库，可脚本重建）');
+        }
       }
     }
 
