@@ -1,0 +1,32 @@
+{
+  "description": "意图分类评测集：问题 → 期望意图（detail/relation/global/stats）。detail 类取自 eval-set.json（原文细节题）；relation/global/stats 为围绕《绍宋》语料另行构造的全局与关系类问题。用途：验证 understandQuery 的意图分类准确率，≥90% 才考虑把 hint 升级为硬路由。",
+  "cases": [
+    { "q": "赵玖在明道宫出了什么意外？", "intent": "detail" },
+    { "q": "赤心队的士卒是什么出身？", "intent": "detail" },
+    { "q": "岳飞身上的纹身是什么？", "intent": "detail" },
+    { "q": "韩世忠被指叛乱时，谁给赵玖讲了汉献帝的故事？", "intent": "detail" },
+    { "q": "金兀术乘夜雪渡淮河是为了什么？", "intent": "detail" },
+    { "q": "三万之约是赵玖和谁的约定？", "intent": "detail" },
+    { "q": "张俊准备开城投降时谁坚决反对？", "intent": "detail" },
+    { "q": "赵玖用什么方式号召天下抗金？", "intent": "detail" },
+
+    { "q": "赵玖和岳飞是什么关系？", "intent": "relation" },
+    { "q": "韩世忠和赵玖之间发生过哪些关键互动？", "intent": "relation" },
+    { "q": "秦桧和金国是什么关系？", "intent": "relation" },
+    { "q": "宗泽对岳飞有怎样的影响？", "intent": "relation" },
+    { "q": "赵玖与大臣们的关系如何变化？", "intent": "relation" },
+    { "q": "金兀术和岳飞在战场上是什么对手关系？", "intent": "relation" },
+
+    { "q": "这本书的主题是什么？", "intent": "global" },
+    { "q": "赵玖的性格成长弧线是怎样的？", "intent": "global" },
+    { "q": "全书的主线剧情可以分成哪几个阶段？", "intent": "global" },
+    { "q": "故事里埋了哪些重要伏笔？", "intent": "global" },
+    { "q": "整体评价一下这本书的叙事风格。", "intent": "global" },
+    { "q": "主角从中变成了什么样的人？", "intent": "global" },
+
+    { "q": "这本书一共有多少章？", "intent": "stats" },
+    { "q": "全书总字数是多少？", "intent": "stats" },
+    { "q": "列出这本书的章节目录。", "intent": "stats" },
+    { "q": "每卷分别有几章？", "intent": "stats" }
+  ]
+}

@@ -3,7 +3,11 @@ import { z } from 'zod';
 import { queryChaptersData, analyzeTrendData, saveReportData } from './dataService.js';
 import { getNovelByTitle, getNovelMeta, listNovels } from './rag/store.js';
 import { retrieve, retrieveMulti } from './rag/retrieve.js';
+import { understandQuery } from './rag/decompose.js';
+import { queryEntityRelations, queryRelationBetween } from './rag/graphStore.js';
+import { getPrefetch } from './rag/prefetch.js';
 import { ragScope } from './rag/context.js';
+import { retrieveLog } from './logger.js';
 
 /**
  * 工具（Function Calling）是 Agent 的"手"：
@@ -75,10 +79,49 @@ export const searchNovel = tool({
       }
       novelId = novel.id;
     }
-    // T4 大型书：查询分解 + 多路检索合并精排；其余级别单路
+    // 预取命中：用户消息进来时已并行完成了"查询理解 + 检索"——
+    // 匹配规则：归一化后字符 bigram 重叠率 ≥0.5 即视为"检索目标一致"
+    // （模型改写检索词很常见：删词/换序/同义，子串匹配接不住；重叠率对这类改写鲁棒）。
+    // 指向其他书或完全无关的查询（重叠率低）回退常规路径，正确性优先。
+    const prefetch = getPrefetch();
+    const scopeTitle = ragScope.getStore()?.focusTitle;
+    const norm = (s: string) => s.replace(/[\s，。？！、：；"'（）【】《》?!,.:;'"()[\]<>]/g, '');
+    const bigrams = (s: string) => {
+      const set = new Set<string>();
+      for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2));
+      return set;
+    };
+    const nAgent = norm(query);
+    const prefetchUsable = prefetch
+      && nAgent.length >= 2
+      && (!novelTitle || novelTitle === scopeTitle)
+      && (() => {
+        const a = bigrams(nAgent);
+        const b = bigrams(norm(prefetch.question));
+        let hit = 0;
+        for (const g of a) if (b.has(g)) hit++;
+        return hit / a.size >= 0.5;
+      })();
+    if (prefetchUsable) {
+      const pre = await prefetch!.promise;
+      if (pre.results !== null) {
+        retrieveLog.info({ intent: pre.intent, hits: pre.results.length, prefetched: true, agentQuery: query }, 'searchNovel 命中预取');
+        return pre.results.length ? pre.results : { message: '未检索到相关内容' };
+      }
+    }
+    // 查询理解（T2+ 统一走一次快模型调用）：意图作检索 hint（global 合并摘要层候选），
+    // T4 同时拿子问题拆解。失败内部回退 detail+原问题，不阻断检索。
+    let understood;
+    try {
+      understood = await understandQuery(query, { decompose: ragScope.getStore()?.tier === 'T4' });
+      retrieveLog.info({ intent: understood.intent, subQueries: understood.subQueries.length }, '查询理解完成');
+    } catch (err) {
+      retrieveLog.warn({ err: err instanceof Error ? err.message : String(err) }, '查询理解失败，直检');
+    }
+    // T4 大型书：子问题多路检索合并精排；其余级别单路（global 意图合并摘要层候选，关键词走词法通道）
     const results = ragScope.getStore()?.tier === 'T4'
-      ? await retrieveMulti(query, topK ?? 3, novelId)
-      : await retrieve(query, topK ?? 3, novelId);
+      ? await retrieveMulti(query, topK ?? 3, novelId, understood)
+      : await retrieve(query, topK ?? 3, novelId, understood?.intent, understood?.keywords);
     return results.length ? results : { message: '未检索到相关内容' };
   },
 });
@@ -111,4 +154,67 @@ export const getNovelInfo = tool({
   },
 });
 
-export const allTools = { queryChapters, analyzeTrend, generateReport, searchNovel, getNovelInfo };
+/** 工具 6：实体关系图查询（GraphRAG）——人物/势力之间的关系边，带原文出处 */
+export const queryRelations = tool({
+  description: '查询知识库中实体（人物/势力/地点等）之间的关系图谱。适用于关系类问题：A和B什么关系、A认识哪些人、A和B有什么间接联系。传一个名字返回该实体的全部关系边；传两个名字返回二者的直接关系及共同关联人（间接关系）。每条关系带章节出处。',
+  inputSchema: z.object({
+    novelTitle: z.string().describe('文档名'),
+    entityA: z.string().describe('实体名（人物/势力/地点等，支持别名）'),
+    entityB: z.string().optional().describe('第二个实体名。传入时查询两个实体间的关系；不传则返回 entityA 的全部关系'),
+  }),
+  execute: async ({ novelTitle, entityA, entityB }) => {
+    const onlyPublic = ragScope.getStore()?.onlyPublic;
+    const novel = await getNovelByTitle(novelTitle);
+    if (!novel || (onlyPublic && novel.owner !== 'public')) {
+      const available = await listNovels(onlyPublic ? 'guest' : 'admin');
+      return { message: `知识库中没有《${novelTitle}》这份文档`, available: available.map((n) => n.title) };
+    }
+    if (entityB) {
+      const r = await queryRelationBetween(novel.id, entityA, entityB);
+      if (!r) return { message: `图谱中找不到「${entityA}」或「${entityB}」（该书可能未构建图谱，或实体名不在库中，可尝试 searchNovel 检索原文）` };
+      return {
+        direct: r.direct.map((d) => ({
+          relation: d.relation,
+          description: d.description,
+          from: d.src.name,
+          to: d.dst.name,
+          出处: d.evidenceChapter,
+        })),
+        indirect: r.commonNeighbors.map((n) => ({
+          via: n.neighbor.name,
+          A与via: `${n.toA.src.name} —${n.toA.relation}— ${n.toA.dst.name}`,
+          B与via: `${n.toB.src.name} —${n.toB.relation}— ${n.toB.dst.name}`,
+          出处: n.toA.evidenceChapter ?? n.toB.evidenceChapter,
+        })),
+      };
+    }
+    const r = await queryEntityRelations(novel.id, entityA);
+    if (!r) return { message: `图谱中找不到「${entityA}」（该书可能未构建图谱，或实体名不在库中，可尝试 searchNovel 检索原文）` };
+    return {
+      entity: { name: r.entity.name, type: r.entity.type, description: r.entity.description, aliases: r.entity.aliases },
+      relations: r.relations.map((d) => ({
+        relation: d.relation,
+        对方: d.src.id === r.entity.id ? d.dst.name : d.src.name,
+        description: d.description,
+        出处: d.evidenceChapter,
+      })),
+    };
+  },
+});
+
+/**
+ * 图工具开关：默认下线（ENABLE_GRAPH_TOOL=1 显式开启）。
+ * 消融实验（eval-graph.json，19 事实点 × 3 配置）证实：agent 遇 relation 意图
+ * 会优先调 queryRelations 并依赖图边作答，当前图质量（谓语噪声、事件边不全）
+ * 使全局/关系题从 58% 掉到 37%——图质量升级（谓语清洗/社区层）前不默认暴露。
+ */
+const withGraphTool = process.env.ENABLE_GRAPH_TOOL === '1';
+
+export const allTools = {
+  queryChapters,
+  analyzeTrend,
+  generateReport,
+  searchNovel,
+  getNovelInfo,
+  ...(withGraphTool ? { queryRelations } : {}),
+};

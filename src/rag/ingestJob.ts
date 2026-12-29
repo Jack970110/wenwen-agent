@@ -1,6 +1,7 @@
 import { chunkNovel, type ChunkOptions, type NovelChunk } from './chunker.js';
 import { embed } from './embed.js';
 import { buildSummaryLayer } from './summaries.js';
+import { buildGraph } from './graph.js';
 import { contentHash, createNovel, deleteNovel, findNovelByContentHash, insertChunks, saveNovelMetaFromChunks, setNovelStatus } from './store.js';
 import { determineTier } from './tier.js';
 import { envPositive, mapPool } from './util.js';
@@ -18,7 +19,7 @@ import { ingestLog } from '../logger.js';
  * 摘要也向量化入库，与原文块同池检索，rerank 统一定序。
  */
 
-export type IngestStage = 'vectorizing' | 'summarizing';
+export type IngestStage = 'vectorizing' | 'summarizing' | 'graphing';
 
 export interface IngestJob {
   id: string;
@@ -122,6 +123,21 @@ async function runJob(job: IngestJob, rawText: string, chunkOpts: ChunkOptions) 
         job.embedded = done;
         job.total = total;
       });
+
+      // 阶段 3（T3/T4）：GraphRAG 实体关系抽取（输入=章摘要）。
+      // 失败不回滚入库：图谱是增强层，向量检索不受影响，可后续用脚本单独重建
+      try {
+        job.stage = 'graphing';
+        job.total = chunks.length;
+        await buildGraph(novelId, {
+          onProgress: (done, total) => {
+            job.embedded = done;
+            job.total = total;
+          },
+        });
+      } catch (err) {
+        ingestLog.warn({ novel: job.title, err: err instanceof Error ? err.message : String(err) }, '图谱构建失败（不影响入库，可脚本重建）');
+      }
     }
 
     await saveNovelMetaFromChunks(novelId, chunks);

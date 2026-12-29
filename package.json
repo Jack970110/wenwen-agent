@@ -17,6 +17,8 @@
     "test:mcp:http": "tsx scripts/test-mcp-http.ts",
     "ingest": "tsx src/ingest.ts",
     "eval": "tsx scripts/eval-retrieval.ts",
+  "eval:intent": "tsx scripts/eval-intent.ts",
+  "graph:build": "tsx scripts/build-graph.ts",
     "test:data": "tsx scripts/test-data-pipeline.ts",
     "eval:e2e": "tsx scripts/eval-e2e.ts",
     "typecheck": "tsc --noEmit"

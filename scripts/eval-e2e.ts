@@ -76,9 +76,14 @@ async function judge(question: string, points: string[], answer: string): Promis
 }
 
 async function main() {
-  const evalSet = JSON.parse(readFileSync('data/eval-e2e.json', 'utf-8'));
+  // 支持指定标注文件：npm run eval:e2e -- [书名] [--file data/eval-graph.json]
+  const args = process.argv.slice(2);
+  const fileIdx = args.indexOf('--file');
+  const evalPath = fileIdx >= 0 ? args[fileIdx + 1] : 'data/eval-e2e.json';
+  const evalSet = JSON.parse(readFileSync(evalPath, 'utf-8'));
   const cases: { q: string; points: string[] }[] = evalSet.cases;
-  const focusNovel = process.argv[2] || '绍宋';
+  // 书名 = 第一个非 --file 及其参数值的位置参数
+  const focusNovel = args.find((a, i) => i !== fileIdx && i !== fileIdx + 1 && !a.startsWith('-')) || '绍宋';
 
   // 管理员登录（focus 绑定需要 admin）
   const first = (process.env.ADMIN_USERS || '').split(',')[0];

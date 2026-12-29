@@ -12,5 +12,7 @@ export interface RagScope {
   tier?: string;
   /** T1 聚焦书的全文（供深度模式阶段 2 直接使用） */
   fullText?: string | null;
+  /** 聚焦书名：searchNovel 判断预取结果是否可复用（agent 的 novelTitle 与聚焦一致时） */
+  focusTitle?: string;
 }
 export const ragScope = new AsyncLocalStorage<RagScope>();

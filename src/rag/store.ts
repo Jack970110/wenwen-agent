@@ -55,6 +55,12 @@ export function ensureSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_chunks_novel ON chunks(novel_id, level);
       CREATE INDEX IF NOT EXISTS idx_chunks_vector ON chunks USING hnsw (vector vector_cosine_ops);
     `);
+    // 词法检索通道（混合检索）：pg_trgm 对中文按字符三元组匹配，专名/字面召回强于纯向量；
+    // bge-m3 对"背嵬军""掼首"这类专名的字面召回不稳定，两路互补。无 zhparser 环境下的 BM25 替代。
+    await pool.query(`CREATE EXTENSION IF NOT EXISTS pg_trgm;`);
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_chunks_trgm ON chunks USING gin (text gin_trgm_ops);
+    `);
     logger.info('pgvector 存储已就绪');
   })();
   // 失败不缓存：首次失败（如 PG 未就绪/扩展未建）后允许下次调用重试，
@@ -313,12 +319,15 @@ export async function searchNovelChunks(
   topK = 3,
   novelId?: string,
   publicOnly?: boolean,
+  onlySummaries?: boolean,
 ): Promise<RetrievedChunk[]> {
   await ensureSchema();
   const conditions: string[] = [];
   const params: unknown[] = [toVectorLiteral(queryVector)];
   if (novelId) { params.push(novelId); conditions.push(`c.novel_id = $${params.length}`); }
   if (publicOnly) conditions.push("n.owner = 'public'");
+  // 摘要层过滤（global 意图的召回 hint）：只搜章摘要/段落摘要等 level>0 块
+  if (onlySummaries) conditions.push('c.level > 0');
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   params.push(topK);
   const limitIdx = params.length;
@@ -337,6 +346,49 @@ export async function searchNovelChunks(
       LIMIT $${limitIdx}
     `, params);
     await client.query('COMMIT');
+    return r.rows as RetrievedChunk[];
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+  }
+}
+
+/**
+ * 词法检索通道：关键词 → trigram 相似度召回（混合检索的稀疏路替代）。
+ * 多关键词 OR，按任一关键词在块内的最佳子串相似度排序。
+ * 关键词来自 understandQuery（同一次 LLM 调用顺带产出），无关键词则跳过该路。
+ */
+export async function searchNovelChunksByKeywords(
+  keywords: string[],
+  topK = 10,
+  novelId?: string,
+  publicOnly?: boolean,
+): Promise<RetrievedChunk[]> {
+  await ensureSchema();
+  const kws = keywords.map((k) => k.trim()).filter((k) => k.length >= 2);
+  if (kws.length === 0) return [];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // word_similarity 阈值调低（专名短词也放进来），交给 rerank 定序
+    await client.query('SET LOCAL pg_trgm.word_similarity_threshold = 0.3');
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    for (const kw of kws) {
+      params.push(kw);
+      conditions.push(`word_similarity($${params.length}, c.text) >= 0.3`);
+    }
+    if (novelId) { params.push(novelId); conditions.push(`c.novel_id = $${params.length}`); }
+    if (publicOnly) conditions.push("n.owner = 'public'");
+    params.push(topK);
+    const r = await client.query(`
+      SELECT c.level, c.chapter, c.text, n.title AS "novelTitle",
+             GREATEST(${kws.map((_, i) => `word_similarity($${i + 1}, c.text)`).join(', ')}) AS similarity
+      FROM chunks c JOIN novels n ON n.id = c.novel_id
+      WHERE ${conditions.join(' OR ')}
+      ORDER BY similarity DESC
+      LIMIT $${params.length}
+    `, params);
     return r.rows as RetrievedChunk[];
   } finally {
     await client.query('ROLLBACK').catch(() => {});

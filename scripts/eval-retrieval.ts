@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { retrieve } from '../src/rag/retrieve.js';
+import { understandQuery } from '../src/rag/decompose.js';
 import { getNovelByTitle } from '../src/rag/store.js';
 import 'dotenv/config';
 
@@ -35,7 +36,14 @@ async function main() {
   let hits = 0;
   const details: string[] = [];
   for (const c of cases) {
-    const results = await retrieve(c.q, K, c.book ? bookIds.get(c.book) : undefined);
+    // 与线上 searchNovel 同链路：查询理解（意图+关键词）→ 混合召回 → rerank
+    let intent, keywords;
+    try {
+      const u = await understandQuery(c.q, { decompose: false });
+      intent = u.intent;
+      keywords = u.keywords;
+    } catch { /* 失败退化为纯向量 */ }
+    const results = await retrieve(c.q, K, c.book ? bookIds.get(c.book) : undefined, intent, keywords);
     const expected = [c.expectChapter, ...(c.accept ?? [])];
     const hit = results.some((r) => expected.includes(r.chapter));
     if (hit) hits++;

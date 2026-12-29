@@ -14,6 +14,7 @@ import { getJob, startIngestJob } from './rag/ingestJob.js';
 import { contentHash, deleteStaleIngestNovels, findNovelByContentHash, findNovelByTitle } from './rag/store.js';
 import { determineTier } from './rag/tier.js';
 import { ragScope } from './rag/context.js';
+import { startPrefetch, runWithPrefetch } from './rag/prefetch.js';
 import { logger, chatLog, authLog } from './logger.js';
 import { checkPassword, getAdminUsers, makeToken, verifyToken, authEnabled } from './auth.js';
 
@@ -197,7 +198,12 @@ app.post('/api/chat', async (c: Context) => {
 
       const sendEvent = (evt: Record<string, unknown>) => stream.writeSSE({ data: JSON.stringify(evt) });
 
-      await ragScope.run({ onlyPublic, tier: focus?.tier, fullText: focus?.fullText }, async () => {
+      await ragScope.run({ onlyPublic, tier: focus?.tier, fullText: focus?.fullText, focusTitle: focus?.title }, async () => {
+        // 首 token 优化：检索预取立即并行启动（与 agent 第一轮 LLM 同时跑），
+        // searchNovel 检索词与用户原话一致时直接复用结果
+        const prefetch = startPrefetch(message.trim(), focus?.title);
+        await sendEvent({ type: 'status', message: focus?.tier === 'T1' ? '思考中…' : '检索知识库中…' });
+        await runWithPrefetch(prefetch, async () => {
         if (deep) {
           /**
            * 两阶段深度模式（绕过智谱 Z1 流式工具调用的接口缺陷）：
@@ -293,7 +299,8 @@ app.post('/api/chat', async (c: Context) => {
               await sendEvent({ type: 'text-delta', text: part.text });
             }
           }
-        }
+        } // else：常规流式模式
+        }); // runWithPrefetch：预取句柄只在请求作用域内可见
       }); // ragScope.run：工具执行层的检索边界只在请求作用域内生效
 
       appendMessage(sessionId, owner, {
