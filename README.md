@@ -12,11 +12,11 @@ AI Agent 服务，目前两条主线：知识库语义问答（RAG，小说/文�
 ┌───────────────────────────────▼───────────────────────────────────────┐
 │                        Node 服务端 (Hono + TS)                        │
 │  ┌─ Agent Loop (AI SDK) ── stopWhen 护栏 + 滑窗上下文 + 断连取消       │
-│  ├─ 工具层: searchNovel / getNovelInfo / queryChapters / analyzeTrend │
-│  │           / generateReport                                        │
+│  ├─ 工具层: searchNovel / getNovelInfo / queryRelations(默认下线)     │
+│  │           / queryChapters / analyzeTrend / generateReport          │
 │  ├─ 两阶段深度模式: 快模型检索 → Z1 纯推理合成（思维链）               │
-│  ├─ RAG: 多级摘要(章/段/全书梗概) + 向量召回 + rerank 精排             │
-│  │        + T4 查询分解多路检索                                       │
+│  ├─ RAG: 意图分类 + 混合检索(稠密+词法) + 多级摘要 + rerank 精排       │
+│  │        + T4 查询分解多路检索 + 请求级检索预取（首 token 优化）      │
 │  ├─ 长任务平台: runner 状态机 + 步骤落库 + 前端轮询                   │
 │  │        剧本: dataAnalysis(确定性管线) / novelAnalysis(模型驱动)     │
 │  ├─ pino 结构化日志: 模块子 logger + requestId + 分级过滤             │
@@ -43,8 +43,10 @@ Agent loop + Function Calling 多工具自主路由，stopWhen 步数护栏，�
 **RAG 知识库问答**
 双切块策略（小说走章节感知切块，文档自动降级段落模式），bge-m3 向量化，rerank 精排，回答标注文档名和章节/段落出处。多级摘要体系：章摘要、段落摘要与原文同池检索，全局问题命中摘要、细节问题命中原文；全书梗概不向量化，聚焦时注入提示词，作为全书级问题（"讲了什么故事"）的答案锚点。T4 复杂问题先查询分解再多路检索。
 
+查询理解前置：每次检索前一次快模型调用产出意图（detail/relation/global/stats）与关键词，意图作检索 hint——global 问题合并摘要层候选一起精排，关键词喂给词法检索通道。混合检索：稠密向量召回之外加 pg_trgm 词法路（对"背嵬军"这类专名的字面召回，bge-m3 语义压缩后不可靠），两路去重合并后统一精排。首 token 优化：用户消息进来就并行预取"查询理解 + 检索"，与 agent 第一轮 LLM 同时跑，searchNovel 命中预取时检索段不在关键路径上；收到消息立刻推 status 事件给前端。
+
 **入库管道**
-Web 异步任务（全局进度卡片、断点状态持久化、并发上限防限流踩踏），内容指纹去重，失败自动回滚，启动时自愈清理僵尸任务。摘要批量生成（4 章/次调用 × 3 并发，433 章书约 20 分钟）。
+Web 异步任务（全局进度卡片、断点状态持久化、并发上限防限流踩踏），内容指纹去重，失败自动回滚，启动时自愈清理僵尸任务。摘要批量生成（4 章/次调用 × 3 并发，433 章书约 20 分钟）。T3/T4 追加图谱构建阶段：从章摘要抽实体关系入 PostgreSQL（自适应并发池，429 减半退避/无限流爬升，429 章 11 分钟），buildGraph 幂等（upsert 不清空，清空走独立 `--clear`）。
 
 **权限与防薅**
 游客免登录，会话按访客隔离，只读公开演示库，可以基于公开数据体验长任务分析；管理员多账号（环境变量配置），知识库一键公开/私有切换。全站日限额 + 单 IP 限频 + 上传大小/格式校验 + 指纹防重复上传。
@@ -76,6 +78,8 @@ cp .env.example .env   # 填入 ZHIPU_API_KEY（open.bigmodel.cn 免费注册）
 | CLI 对话 | `npm run dev` | 终端直接对话 |
 | 文档入库 | `npm run ingest -- <txt> <文档名>` | CLI 入库（小说/文档通用）；Web 端可在页面直接上传 |
 | 检索评测 | `npm run eval -- [K]` | 跑标注集算命中率@K |
+| 意图评测 | `npm run eval:intent` | 意图分类准确率 + 混淆矩阵 |
+| 图谱构建 | `npm run graph:build -- --book <书名>` | 实体关系抽取；`--query/--pair` 查询、`--merge` 归一、`--clear` 清空 |
 | MCP 服务 | `npm run mcp:http` | HTTP 传输（stdio 由宿主按 .mcp.json 自动拉起） |
 | Docker | `docker compose up -d` | 构建镜像 + 数据卷 + 自动重启 |
 
@@ -101,6 +105,22 @@ cp .env.example .env   # 填入 ZHIPU_API_KEY（open.bigmodel.cn 免费注册）
 结论：检索质量随分级下降。T4 的查询分解多路检索对细节类问题（人物/起因）贡献显著，T3 单路在语义距离远的问题上丢分。这也是跨书泛化的第一个数据点：不是管道对书过拟合，是分级路由的能力差异。另外 T1 书（全文注入）根本不经过检索，召回评测对它无意义，评测方法必须跟随分级。
 
 > 历史基线（旧演示书 12 条小池）：纯向量 命中率@1 58% → +rerank 75%，rerank 收益在真实大池上更显著。
+
+### 意图分类与 GraphRAG 消融
+
+意图分类（understandQuery，快模型一次调用）：detail/relation/global/stats 四类，评测集 24 条全对（`data/eval-intent.json`，跑分 `npm run eval:intent`）。意图只作检索 hint 不做硬路由，分类错了由 agent 工具纠偏。
+
+GraphRAG 支路（graph.ts/graphStore.ts）：章摘要抽实体关系入 PostgreSQL，`npm run graph:build` 构建（支持 --query/--pair 抽查、--merge 归一、--clear 清空）。结论写在前面：**queryRelations 图工具默认下线**（ENABLE_GRAPH_TOOL=1 开启）。消融数据（`data/eval-graph.json`，10 题全局/关系类，19 个事实点）：
+
+| 配置 | 事实点命中率 |
+|---|---|
+| 图工具开 | 37% |
+| 图工具关 | 58%（= 基线） |
+| 图工具关 + 词法关 | 42% |
+
+原因：agent 遇关系类问题会优先调图工具并依赖图边作答，当前图质量（谓语噪声、关键事件边不全、主名归一不稳）撑不起回答，反而挤掉了能命中的摘要层检索。词法通道在同一实验里中性偏正面（58% vs 42%），保留。图质量升级（谓语清洗、社区层摘要）后重新评测再启用。
+
+教训一条：实体归一曾用"聚组裁决"（候选对并查集聚组后一次 LLM 裁决整组），传递链把 478 个实体并成一个实体；改成逐对裁决（428 对裁决合并 227 个）才稳。
 
 ### 端到端事实性评测（eval:e2e）
 
@@ -150,10 +170,13 @@ src/
 │   ├── chunker.ts      章节感知切块（支持自定义参数：块长/小块合并阈值/同章重叠/自定义边界正则；文档类文本自动降级段落模式）
 │   ├── embed.ts        bge-m3 向量化（429 指数退避重试）
 │   ├── rerank.ts       cross-encoder 精排（免费 API，失败自动降级）
-│   ├── retrieve.ts     统一检索入口：粗召回 → 精排（T4 多路分解检索）
-│   ├── decompose.ts    T4 查询分解：复杂问题拆 2-3 个子问题（失败回退单路）
+│   ├── retrieve.ts     统一检索入口：混合召回（稠密+词法 trigram）→ 精排（T4 多路分解检索；意图 hint）
+│   ├── decompose.ts    查询理解：意图四分类 + 关键词抽取 + T4 查询分解（失败回退）
 │   ├── summaries.ts    多级摘要层：章摘要(level 1)/段落摘要(level 2)/全书梗概(book_summary)
 │   ├── summarize.ts    LLM 摘要调用（批量 4 章/次 + 占位词质量校验）
+│   ├── graph.ts        GraphRAG 抽取管道：章摘要 → 实体/关系（自适应并发池 + 逐对归一）
+│   ├── graphStore.ts   图存储（PG entities/relations 表 + 图查询：实体边/双实体路径/共同邻居）
+│   ├── prefetch.ts     请求级检索预取（与 agent 第一轮 LLM 并行，searchNovel bigram 命中复用）
 │   ├── tier.ts         T1-T4 体量分级（阈值 env 可覆盖）
 │   ├── store.ts        向量存储（PostgreSQL + pgvector，HNSW 索引 + <=> 余弦距离）+ 结构元数据 + 指纹去重
 │   ├── ingestJob.ts    异步入库任务队列（状态机/分段耗时日志/并发上限/失败回滚）
@@ -218,10 +241,13 @@ CLI（`npm run ingest`）与 Web 上传（`ingestJob.ts` 异步任务）走同�
                               T3/T4: generateBookSummary（全书梗概，
                               不向量化，存 novels.book_summary）
                                               │
+                              T3/T4: buildGraph（章摘要抽实体关系，
+                              幂等 upsert，失败不影响入库可脚本重建）
+                                              │
                                     失败自动回滚 deleteNovel
                                     （不留半截数据）
                                               ▼
-                                  SQLite chunks 表（level 列
+                                  PostgreSQL chunks 表（level 列
                                   区分 0 原文 / 1 章摘要 / 2 段落摘要）
 ```
 
@@ -236,7 +262,7 @@ CLI（`npm run ingest`）与 Web 上传（`ingestJob.ts` 异步任务）走同�
 | 切块 | 通用语义切片 / 自定义分隔符 | 手写章节感知切块（卷识别 + 全局章计数解耦） | 思路相同；本项目按"第X章"边界切、天然带章节溯源，对网文更准 |
 | 摘要层 | L0/L1/L2 自动聚合，增量重生成 | level 0/1/2（原文/章摘要/段落摘要），入库时批处理生成 | 同构；它多增量演化，本项目层级固定三级、可解释可控 |
 | 定级路由 | 无（统一管道） | T1-T4 按 totalChars 定级，T1 全文注入免检索 | 本项目独有，避免小文档白跑全管道 |
-| 检索 | 混合检索（稠密+稀疏）+ 标量过滤 + rerank | 向量召回 + rerank，T4 多路去重终排 | 它多稀疏向量和标量过滤；规模上是托管集群（HNSW/DiskANN）vs SQLite 暴力余弦 |
+| 检索 | 混合检索（稠密+稀疏）+ 标量过滤 + rerank | 混合检索（稠密 + pg_trgm 词法路）+ rerank，T4 多路去重终排 | 它多标量过滤；规模上是托管集群（HNSW/DiskANN）vs 单机 PG（HNSW + GIN trigram） |
 | 查询分解 | DeepSearch（旗舰版付费） | 查询分解 + 失败回退单路 | 思路一致 |
 
 不迁移的理由：托管服务按量付费（本管道零成本）、全托管后手写管道的作品集价值归零、网文章回结构手写切块更贴。反过来，VikingDB 是数据规模到性能阶梯顶点时的生产化备选（见 Roadmap）。
@@ -258,14 +284,19 @@ CLI（`npm run ingest`）与 Web 上传（`ingestJob.ts` 异步任务）走同�
 - 同书不同副本检测：指纹拦完全相同文件，同名格式差异副本入库时 409 需确认（Web confirm / CLI `--yes`）
 - 小说文本分析剧本（novelAnalysis）
 - 数据分析工作台（侧栏双来源切换、任务列表、步骤时间线、两段式数据集上传）
+- 意图分类（detail/relation/global/stats，评测 24/24，hint 非硬路由）
+- 混合检索：pg_trgm 词法路补专名字面召回，细节题基线 94% 无回归
+- 检索预取 + status 即时回执（首 token 优化，检索段移出关键路径）
+- GraphRAG 支路与消融（图工具默认下线，见"意图分类与 GraphRAG 消融"）
 
 待做：
 
 - [x] 向量存储迁移 PostgreSQL+pgvector（2026-12：HNSW 索引 + <=> 余弦距离替代 JSON 文本 + 暴力扫描；多节点部署前提）
+- [ ] 图质量升级：谓语清洗（抽取噪声"与"类单字边）、社区摘要层（level 3 进向量池）、主名归一——完成后重跑 eval-graph 决定是否重新启用 queryRelations
 - [ ] 通用数据分析剧本（genericAnalysis，构想）：任意 CSV/xlsx 上传即分析。分层：确定性画像层（纯代码：列类型推断、分布/缺失/相关性、分组聚合、异常值）→ LLM 语义层（看列名+画像+样本判断数据含义与值得分析的角度，可多轮 function calling 调"分组统计/过滤/再画像"原语深挖）→ 报告合成（结论必须引用计算数字，模型挂了降级纯画像摘要）。存储需新增通用宽表，走 runner 注册新剧本，平台层零改动
 - [ ] 摘要层增量重生成：当前是批处理一次性生成（对齐 VikingDB 的增量演化能力）；被内容过滤跳过的章支持定向补跑
 - [ ] 大文件上传体验优化（分片）
 
 ## 免费模型清单
 
-智谱：glm-4-flash（主力）、glm-z1-flash（深度思考）、glm-4.7-flash（eval:e2e 的 judge，MODEL_JUDGE 可覆盖）、4.6V-Flash（视觉备用，代码暂未接入）；硅基流动：bge-m3（向量化）、bge-reranker-v2-m3（精排）
+智谱：glm-4-flash（主力 + eval judge，MODEL_JUDGE 可覆盖）、glm-z1-flash（深度思考）、4.6V-Flash（视觉备用，代码暂未接入）；硅基流动：bge-m3（向量化）、bge-reranker-v2-m3（精排）。judge 固定用 glm-4-flash：glm-4.7-flash 高峰限流会让评测出现假低分。
