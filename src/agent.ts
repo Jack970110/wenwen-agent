@@ -2,6 +2,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { streamText, stepCountIs, type ModelMessage } from 'ai';
 import { allTools } from './tools.js';
 import { listNovels } from './rag/store.js';
+import { chatLog } from './logger.js';
 
 /**
  * 智谱开放平台的接口兼容 OpenAI 格式，所以用 openai-compatible provider。
@@ -122,6 +123,23 @@ export function runAgent(
     // 不让模型生成会被丢弃的回答——两阶段深度模式的阶段 1 用
     stopWhen: opts.retrievalOnly ? stepCountIs(1) : stepCountIs(8),
   });
+
+  // 缓存命中观测：inputTokens 里的 cacheRead 占比高 = 前缀缓存生效
+  // （system prompt + 工具 schema 是稳定前缀）。glm-4-flash 免费档是否真的
+  // 支持前缀缓存靠这个日志实测，攒线上数据再决定要不要上 prompt cache 调优。
+  void Promise.resolve(result.usage)
+    .then((u) => {
+      chatLog.info(
+        {
+          input: u.inputTokens,
+          cacheRead: u.inputTokenDetails?.cacheReadTokens ?? 0,
+          cacheWrite: u.inputTokenDetails?.cacheWriteTokens ?? 0,
+          output: u.outputTokens,
+        },
+        'LLM usage（缓存命中观测）',
+      );
+    })
+    .catch(() => {}); // abort 时 usage 不可得，静默
 
   return result;
 }
